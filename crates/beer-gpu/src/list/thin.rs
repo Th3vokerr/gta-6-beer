@@ -73,7 +73,12 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("BEER_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
+        // A hybrid CPU can have eight translator workers competing with
+        // title workers on a smaller fast-core set. Compare both routes
+        // in the current scene when the title is bound to that subset.
+        let restricted = std::thread::available_parallelism()
+            .is_ok_and(|total| crate::host::effective_frame_threads() < total.get());
+        let auto = asked.as_deref() == Some("auto") || (asked.is_none() && restricted);
         // Default ON in BEER (benchmarked +6.8% city FPS, 100% GPU util); opt out via `BEER_DEFER_LISTS=0`/`off`.
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,
@@ -1847,12 +1852,36 @@ fn promote_pending(
     if ready.queue.is_empty() {
         return (None, 0);
     }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
+    // For a large batch, scan the ready queue once while its lock is held.
+    // Preserve the requested order, and leave unrelated work in FIFO order.
+    if pending.len() >= 8 && ready.queue.len() >= 8 {
+        let ranks: std::collections::HashMap<_, _> = pending
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, rec)| !rec.done())
+            .map(|(rank, rec)| (Arc::as_ptr(rec), rank))
+            .collect();
+        let mut found = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
+        let len = ready.queue.len();
+        for _ in 0..len {
+            let Some(rec) = ready.queue.pop_front() else { break };
+            if let Some(&rank) = ranks.get(&Arc::as_ptr(&rec)) {
+                found.push((rank, rec));
+            } else {
+                ready.queue.push_back(rec);
+            }
+        }
+        found.sort_unstable_by_key(|(rank, _)| *rank);
+        promoted.extend(found.into_iter().map(|(_, rec)| rec));
+    } else {
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                promoted.push(r);
+            }
         }
     }
     let mut ordered = promoted.into_iter();
@@ -3225,6 +3254,22 @@ mod scheduler_tests {
         assert!(queue.is_empty());
         for expected in [&a, &b, &c, &d] {
             assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
+        }
+    }
+
+    #[test]
+    fn large_submission_promotes_in_batch_order_and_retains_unrelated_fifo() {
+        let jobs: Vec<_> = (0..12).map(|_| job(false)).collect();
+        let queue = Mutex::new(ReadyQueue { queue: jobs.iter().cloned().collect(), idle: 3 });
+        let mut batch: Vec<_> = jobs[2..10].iter().rev().cloned().collect();
+        let (first, wake) = promote_pending(&mut batch, &queue, false);
+        assert!(Arc::ptr_eq(&first.unwrap(), &jobs[9]));
+        assert_eq!(wake, 3);
+        let ready = held(&queue);
+        let expected = [8, 7, 6, 5, 4, 3, 2, 0, 1, 10, 11];
+        assert_eq!(ready.queue.len(), expected.len());
+        for (actual, index) in ready.queue.iter().zip(expected) {
+            assert!(Arc::ptr_eq(actual, &jobs[index]));
         }
     }
 

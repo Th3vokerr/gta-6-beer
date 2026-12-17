@@ -573,13 +573,14 @@ mod tests {
             let texture = ID3D12Resource::from_raw(texture);
             assert!(taken() > 0);
 
-            // The sparse heaps' list cannot grow: none is found, nothing is free.
-            let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
+            // The sparse heaps' list cannot grow, so it returns no candidates.
+            let (mut sparse, mut count) = ([0u64; 4], 7);
             beer_d3d12ma_fail_growths(1);
-            beer_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
-            assert_eq!((count, free), (0, 0));
-            beer_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
-            assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
+            beer_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count);
+            assert_eq!(count, 0);
+            count = 7;
+            beer_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count);
+            assert_eq!(count, 0, "the sole occupied heap has no fuller destination");
 
             drop(texture);
             assert_eq!(taken(), 0);

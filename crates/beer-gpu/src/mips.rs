@@ -2619,7 +2619,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         handles: Vec<u64>,
     }
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    // A source heap with a busy texture cannot go away this pass. Leave
+    // the other textures in place until the upload or rebinding settles.
+    let mut blocked_heaps: HashSet<usize> = HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
@@ -2631,8 +2633,8 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
                 // Its detile published and its upload, if any, sent.
                 l.objects == 0 && l.landing.is_none() && !matches!(l.readback, Readback::Upload(..))
             });
-        if !movable {
-            blocked.insert(key);
+        if !movable || hosted.made().is_none() || single_plane_subresources(hosted.desc()).is_none() {
+            blocked_heaps.insert(at);
             continue;
         }
         let handle = handle_of(index as u32, slot.generation);
@@ -2642,21 +2644,23 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
             .handles
             .push(handle);
     }
+    for g in groups.values() {
+        let all_users = match g.name {
+            // Every user of it shows it: no open change took it.
+            Some(name) => m
+                .store
+                .by_name
+                .get(&name)
+                .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+            None => g.handles.len() == 1,
+        };
+        if !all_users {
+            blocked_heaps.insert(g.rank);
+        }
+    }
     let mut order: Vec<Group> = groups
-        .into_iter()
-        .filter(|(key, g)| {
-            !blocked.contains(key)
-                && match g.name {
-                    // Every user of it shows it: no open change took it.
-                    Some(name) => m
-                        .store
-                        .by_name
-                        .get(&name)
-                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
-                    None => g.handles.len() == 1,
-                }
-        })
-        .map(|(_, g)| g)
+        .into_values()
+        .filter(|g| !blocked_heaps.contains(&g.rank))
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);

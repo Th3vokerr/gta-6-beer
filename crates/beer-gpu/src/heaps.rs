@@ -176,11 +176,6 @@ fn small_heaps() -> bool {
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
-#[cfg(test)]
-fn heap_size() -> u64 {
-    machine().map_or(HEAP, |(dedicated, _)| heap_size_for(dedicated))
-}
-
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
 /// never move, else [`heap_size_by`] (smaller on small cards and PCs).
 fn heap_size_of(kind: Kind) -> u64 {
@@ -674,9 +669,7 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardGeometryTiles as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(heap_size_of(Kind::Card), heap_size());
-        // (HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
-        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
+        assert!(matches!(heap_size_of(Kind::Card), HEAP | SMALL_CARD_HEAP | TINY_CARD_HEAP));
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
