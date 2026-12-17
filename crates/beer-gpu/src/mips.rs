@@ -2568,8 +2568,8 @@ fn check_compaction() {
     if !crate::texheap::compaction_wanted_now(pooled, taken, crate::texheap::block(), card_over) {
         return;
     }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
-    if sparse.is_empty() || free == 0 {
+    let Some(sparse) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    if sparse.is_empty() {
         return;
     }
     // Under pressure we can retry on the next frame if a worker is

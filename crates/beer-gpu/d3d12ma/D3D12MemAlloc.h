@@ -1007,6 +1007,9 @@ public:
     */
     POOL_DESC GetDesc() const;
 
+    // Beer extension: release one empty block above MinBlockCount.
+    UINT64 BeerTrimEmptyBlock();
+
     /** \brief Retrieves basic statistics of the custom pool that are fast to calculate.
 
     \param[out] pStats %Statistics of the current pool.

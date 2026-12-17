@@ -133,7 +133,7 @@ const OWN: u64 = LARGE / 2;
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
-pub(crate) const CHUNK: u64 = 4 << 20;
+const CHUNK: u64 = 4 << 20;
 /// The chunk on cards under [`SMALL_CARD`]: a chunk is held while any piece
 /// lies on it, and at 4 MiB a drive was measured holding 537 MB of the
 /// geometry pool for 471 MB of pieces; 1 MiB holds less beyond the pieces
@@ -145,7 +145,7 @@ const SMALL_CARD: u64 = 10 << 30;
 /// The chunk a large buffer's memory is mapped in, chosen once:
 /// `BEER_GEOMETRY_CHUNK_MB` (1, 2 or 4), else [`SMALL_CHUNK`] on a card
 /// whose budget is under [`SMALL_CARD`], else [`CHUNK`].
-fn chunk() -> u64 {
+pub(crate) fn chunk() -> u64 {
     static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CHOSEN.get_or_init(|| {
         let asked = std::env::var("BEER_GEOMETRY_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());

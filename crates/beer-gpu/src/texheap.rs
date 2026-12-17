@@ -57,9 +57,10 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn beer_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn beer_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn beer_d3d12ma_trim_empty(heaps: *mut c_void, wanted: u64) -> u64;
     // heap compaction.
     fn beer_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
-    fn beer_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn beer_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64);
     fn beer_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -135,6 +136,32 @@ unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+
+/// Drops allocator spares after two maintenance samples above the local
+/// budget. An empty block has no live allocations, including GPU-held
+/// resources whose placement tags keep their allocations alive.
+pub(crate) fn trim_empty_under_pressure() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static WAS_OVER: AtomicBool = AtomicBool::new(false);
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    if !crate::perf_flags::env_bool(&ENABLED, "BEER_TEXHEAP_TRIM_EMPTY", "release empty texture heaps over budget") {
+        return;
+    }
+    let excess = crate::cardmem::figures()
+        .filter(|f| f.budget != 0)
+        .map_or(0, |f| f.used.saturating_sub(f.budget));
+    if !WAS_OVER.swap(excess != 0, Relaxed) || excess == 0 {
+        return;
+    }
+    // SAFETY: the allocator and its pools live for the run. Each pool
+    // detaches the empty block under the same lock used for allocation.
+    let released = unsafe { beer_d3d12ma_trim_empty(allocator.raw, excess) };
+    if released != 0 {
+        tracing::info!(released_kib = released >> 10, "released empty texture heaps under VRAM pressure");
+    }
+}
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     if let Some(a) = ALLOCATOR.get() {
@@ -257,18 +284,18 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// The heaps of the pools for textures that are no targets that hold at
-/// most `most_milli` thousandths of their size, those that hold least first
-/// (at most `cap`), and the free bytes of the other heaps of those pools.
+/// most `most_milli` thousandths of their size and have enough room in
+/// fuller heaps of the same pool, least occupied first (at most `cap`).
 /// (heap compaction.)
-pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<Vec<u64>> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut heaps = vec![0u64; cap];
-    let (mut count, mut free) = (0u64, 0u64);
+    let mut count = 0u64;
     // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
     // numbers; the out pointers are ours.
-    unsafe { beer_d3d12ma_sparse(allocator.raw, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
+    unsafe { beer_d3d12ma_sparse(allocator.raw, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count) };
     heaps.truncate(count as usize);
-    Some((heaps, free))
+    Some(heaps)
 }
 
 /// A texture like `old` (its description, in the copy-destination state),

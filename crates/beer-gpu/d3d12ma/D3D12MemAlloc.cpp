@@ -5836,6 +5836,7 @@ public:
 
     HRESULT CreateMinBlocks();
     bool IsEmpty();
+    UINT64 BeerTrimEmptyBlock();
 
     HRESULT Allocate(
         UINT64 size,
@@ -8673,6 +8674,39 @@ bool BlockVector::IsEmpty()
     return m_Blocks.empty();
 }
 
+UINT64 BlockVector::BeerTrimEmptyBlock()
+{
+    NormalBlock* empty = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!m_HasEmptyBlock || m_Blocks.size() <= m_MinBlockCount)
+            return 0;
+        for (size_t index = m_Blocks.size(); index--; )
+        {
+            NormalBlock* block = m_Blocks[index];
+            if (!block->m_pMetadata->IsEmpty())
+                continue;
+            empty = block;
+            m_Blocks.remove(index);
+            break;
+        }
+        m_HasEmptyBlock = false;
+        for (size_t index = 0; index < m_Blocks.size(); ++index)
+        {
+            if (m_Blocks[index]->m_pMetadata->IsEmpty())
+            {
+                m_HasEmptyBlock = true;
+                break;
+            }
+        }
+    }
+    if (empty == NULL)
+        return 0;
+    const UINT64 bytes = empty->m_pMetadata->GetSize();
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), empty);
+    return bytes;
+}
+
 HRESULT BlockVector::Allocate(
     UINT64 size,
     UINT64 alignment,
@@ -10168,6 +10202,12 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
+}
+
+UINT64 Pool::BeerTrimEmptyBlock()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->GetBlockVector()->BeerTrimEmptyBlock();
 }
 
 void Pool::GetStatistics(Statistics* pStats)

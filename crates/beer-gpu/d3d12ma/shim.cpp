@@ -464,16 +464,20 @@ extern "C" void beer_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
 
 // The heaps of the pools for textures that are no targets that hold no more than
 // `most` thousandths of their size, those that hold least first, at most `cap` of them into
-// `sparse` (as numbers, as `beer_d3d12ma_where` gives them); `count` is how many. `free` is the free
-// bytes of the other heaps of those pools: what moving the textures out of the sparse ones can take.
+// `sparse` (as numbers, as `beer_d3d12ma_where` gives them); `count` is how many.
+// A source must have enough space in fuller heaps of its own pool to empty.
 // Where the list could not be grown (memory there was not), no heap is found and nothing is free:
 // nothing is moved this time, and the next look tries again.
-extern "C" void beer_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
+extern "C" void beer_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count) {
     *count = 0;
-    *free = 0;
     guarded([&]() -> HRESULT {
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        struct Candidate {
+            UINT64 taken;
+            UINT64 size;
+            int pool;
+            ID3D12Heap* heap;
+        };
+        std::vector<Candidate> found;
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
@@ -481,21 +485,38 @@ extern "C" void beer_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 if (held.pool == 1) continue;
                 const UINT64 taken = held.taken;
                 const UINT64 size = heaps->sizes[held.pool];
-                if (taken * 1000 <= size * most) {
-                    growth();
-                    found.emplace_back(taken, heap);
-                } else {
-                    elsewhere += size - (std::min)(taken, size);
-                }
+                growth();
+                found.push_back({taken, size, held.pool, heap});
             }
         }
-        std::sort(found.begin(), found.end());
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const auto& [taken, heap] : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken;
+        });
+        UINT64 fuller_free[5] = {};
+        // Equal occupancies cannot receive from each other. Check each group
+        // against fuller heaps before adding its capacity to the running total.
+        for (size_t end = found.size(); end != 0;) {
+            size_t start = end - 1;
+            while (start != 0 && found[start - 1].taken == found[end - 1].taken) --start;
+            for (size_t i = start; i < end; ++i) {
+                auto& entry = found[i];
+                if (entry.taken * 1000 > entry.size * most ||
+                    entry.taken > fuller_free[entry.pool]) {
+                    entry.heap = nullptr;
+                }
+            }
+            for (size_t i = start; i < end; ++i) {
+                const auto& entry = found[i];
+                fuller_free[entry.pool] += entry.size - (std::min)(entry.taken, entry.size);
+            }
+            end = start;
         }
-        *free = elsewhere;
+        for (const auto& entry : found) {
+            if (*count == cap) break;
+            if (entry.heap) {
+                sparse[(*count)++] = reinterpret_cast<UINT64>(entry.heap);
+            }
+        }
         return S_OK;
     });
 }
@@ -535,7 +556,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
             const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = there >= here;
+            denser = there > here;
         }
     } catch (...) {
         // Nothing holds the allocation yet.
@@ -575,4 +596,13 @@ extern "C" void beer_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+extern "C" UINT64 beer_d3d12ma_trim_empty(Heaps* heaps, UINT64 wanted) {
+    UINT64 released = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (released >= wanted) break;
+        released += pool->BeerTrimEmptyBlock();
+    }
+    return released;
 }

@@ -699,6 +699,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
     crate::poolheap::trim_layouts();
+    crate::texheap::trim_empty_under_pressure();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_scratch();
