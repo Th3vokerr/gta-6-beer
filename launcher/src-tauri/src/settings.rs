@@ -1,0 +1,535 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::Path,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+#[allow(dead_code)]
+#[path = "../../../crates/beer-game/src/settings.rs"]
+mod title;
+pub use title::{Page, SETTINGS};
+#[cfg(test)]
+pub use title::STARTING;
+
+pub type Values = BTreeMap<String, String>;
+pub const DEFAULT: &str = "default";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Definition {
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    choices: Vec<&'static str>,
+    default_detail: Option<&'static str>,
+    advanced: bool,
+    launch_only: bool,
+}
+
+pub fn definitions() -> Vec<Definition> {
+    SETTINGS
+        .iter()
+        .filter(|def| !def.ini_only())
+        .map(|def| Definition {
+            key: def.key,
+            label: def.label,
+            description: def.about,
+            choices: def.choices.iter().map(|choice| choice.text).collect(),
+            // The frame-rate cap left at Auto is Beer's 60 (`beer_hle` `release_default`).
+            default_detail: def.target.layer_default().or((def.key == "frame_rate").then_some("60")),
+            advanced: def.page == Page::Untested,
+            launch_only: def.at_launch(),
+        })
+        .collect()
+}
+
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim(), value.split([';', '#']).next()?.trim()))
+}
+
+fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
+    if value.eq_ignore_ascii_case(DEFAULT) {
+        return Some(DEFAULT);
+    }
+    def.choices
+        .iter()
+        .find(|choice| choice.text.eq_ignore_ascii_case(value))
+        .or_else(|| {
+            let number = value.parse::<f64>().ok()?;
+            def.choices
+                .iter()
+                .find(|choice| (choice.value - number).abs() < 1e-4)
+        })
+        .map(|choice| choice.text)
+}
+
+fn parse(text: &str) -> Values {
+    let mut values = Values::new();
+    for (key, value) in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(entry)
+    {
+        if let Some(def) = SETTINGS
+            .iter()
+            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+            && let Some(value) = parse_value(def, value)
+        {
+            if value == DEFAULT {
+                values.remove(key);
+            } else {
+                values.insert(key.into(), value.into());
+            }
+        }
+    }
+    values
+}
+
+pub fn read_optional(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    persist(stage_write(path, data)?, path, || Ok(()))
+}
+
+/// Moves a staged file over `path`. A file that was just read can stay held
+/// for a moment (by a virus scanner, for one): a refused replace is retried
+/// briefly before it counts as an error. `check` runs before every try, so
+/// a file another process changed in the meantime is never replaced.
+pub fn persist(staged: tempfile::NamedTempFile, path: &Path, check: impl FnMut() -> Result<()>) -> Result<()> {
+    retry_persist(staged, path, check, |file| file.persist(path), std::thread::sleep)
+}
+
+/// [`persist`] with the replace and the wait given, for the tests.
+fn retry_persist(
+    mut staged: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+    mut replace: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    let mut retries = 20;
+    loop {
+        check()?;
+        match replace(staged) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                staged = error.file;
+                retries -= 1;
+                wait(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.error).with_context(|| format!("Replacing {}", path.display())),
+        }
+    }
+}
+
+/// `data` written to a temporary file beside `path`, ready to be moved over it.
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .context("Destination has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+pub fn path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("7952987A").join("settings.ini")
+}
+
+/// With no settings file yet, the values a new one starts from
+/// ([`title::STARTING`]), as the game writes them when it makes one.
+pub(crate) fn starting() -> Values {
+    title::STARTING.iter().map(|(key, value)| ((*key).into(), (*value).into())).collect()
+}
+
+pub fn load(data_dir: &Path) -> Result<Values> {
+    let path = path(data_dir);
+    if !path.exists() {
+        return Ok(starting());
+    }
+    Ok(parse(&read_optional(&path)?))
+}
+
+fn comment_only(line: &str) -> Option<String> {
+    let (_, value) = line.split_once('=')?;
+    let i = value.find([';', '#'])?;
+    let leading = &line[..line.len() - line.trim_start().len()];
+    Some(format!("{leading}{}", &value[i..]))
+}
+
+fn rewrite(text: &str, changes: &Values) -> Result<String> {
+    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    for (key, value) in changes {
+        let def = defs
+            .get(key.as_str())
+            .with_context(|| format!("Unknown setting {key}"))?;
+        ensure!(!def.at_launch(), "{key} is a launch setting");
+        ensure!(
+            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
+            "Invalid value for {}",
+            def.label
+        );
+    }
+
+    let (bom, source) = text
+        .strip_prefix('\u{feff}')
+        .map_or(("", text), |source| ("\u{feff}", source));
+    let newline = if source.contains("\r\n") || source.is_empty() {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lines: Vec<_> = source.lines().collect();
+    let last: HashMap<_, _> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| entry(line).map(|(key, _)| (key, i)))
+        .collect();
+    let mut explicit_defaults = HashSet::new();
+    for (key, value) in lines.iter().filter_map(|line| entry(line)) {
+        if let Some(def) = defs.get(key)
+            && let Some(value) = parse_value(def, value)
+        {
+            if value == DEFAULT {
+                explicit_defaults.insert(key);
+            } else {
+                explicit_defaults.remove(key);
+            }
+        }
+    }
+    let mut written = HashSet::new();
+    let mut out = Vec::with_capacity(lines.len() + changes.len());
+    for (i, line) in lines.into_iter().enumerate() {
+        let Some((key, value)) = entry(line) else {
+            out.push(line.to_owned());
+            continue;
+        };
+        let Some(def) = defs.get(key) else {
+            out.push(line.to_owned());
+            continue;
+        };
+
+        if let Some(new) = changes.get(key) {
+            if new != DEFAULT && last.get(key) == Some(&i) {
+                let (prefix, value) = line.split_once('=').unwrap();
+                let after_indent = value.trim_start();
+                let whitespace = &value[..value.len() - after_indent.len()];
+                let suffix = after_indent.find([';', '#']).map_or("", |pos| {
+                    let start = after_indent[..pos].trim_end().len();
+                    &after_indent[start..]
+                });
+                let suffix = if suffix.starts_with([';', '#']) {
+                    format!(" {suffix}")
+                } else {
+                    suffix.to_owned()
+                };
+                out.push(format!("{prefix}={whitespace}{new}{suffix}"));
+                written.insert(key);
+            } else if let Some(comment) = comment_only(line) {
+                out.push(comment);
+            }
+        } else if def.at_launch()
+            || explicit_defaults.contains(key)
+            || value.eq_ignore_ascii_case(DEFAULT)
+        {
+            if let Some(comment) = comment_only(line) {
+                out.push(comment);
+            }
+        } else {
+            out.push(line.to_owned());
+        }
+    }
+
+    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+        let additions: Vec<_> = SETTINGS
+            .iter()
+            .filter_map(|def| {
+                let value = changes.get(def.key)?;
+                (def.page == page && value != DEFAULT && !written.contains(def.key))
+                    .then(|| format!("{} = {value}", def.key))
+            })
+            .collect();
+        if additions.is_empty() {
+            continue;
+        }
+        let header = format!("[{section}]");
+        if let Some(start) = out
+            .iter()
+            .rposition(|line| line.trim().eq_ignore_ascii_case(&header))
+        {
+            let end = out[start + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map_or(out.len(), |next| start + 1 + next);
+            let after = (start + 1..end)
+                .rev()
+                .find(|i| entry(&out[*i]).is_some())
+                .unwrap_or(start);
+            out.splice(after + 1..after + 1, additions);
+        } else {
+            if out.last().is_some_and(|line| !line.is_empty()) {
+                out.push(String::new());
+            }
+            out.push(header);
+            out.extend(additions);
+        }
+    }
+
+    if out.is_empty() {
+        return Ok(bom.to_owned());
+    }
+    Ok(format!("{bom}{}{newline}", out.join(newline)))
+}
+
+/// The settings file changed between its read and the replace (the game's
+/// F10 menu saved a choice): the save starts again from the file as it is.
+#[derive(Debug)]
+struct ChangedMeanwhile;
+
+impl std::fmt::Display for ChangedMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the settings file changed while it was being saved")
+    }
+}
+
+impl std::error::Error for ChangedMeanwhile {}
+
+pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
+    match save_once(data_dir, changes) {
+        Err(error) if error.downcast_ref::<ChangedMeanwhile>().is_some() => save_once(data_dir, changes),
+        done => done,
+    }
+}
+
+/// [`save`] from one read of the file: never over a change made after it.
+fn save_once(data_dir: &Path, changes: &Values) -> Result<Values> {
+    let path = path(data_dir);
+    let before = read_optional(&path)?;
+    // The first write makes the file: it starts from the new-file values, the
+    // changes on top.
+    let changes = if path.exists() {
+        changes.clone()
+    } else {
+        let mut all = starting();
+        all.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+        all
+    };
+    let after = rewrite(&before, &changes)?;
+    if before != after || !path.exists() {
+        let staged = stage_write(&path, after.as_bytes())?;
+        persist(staged, &path, || {
+            if read_optional(&path)? == before {
+                Ok(())
+            } else {
+                Err(anyhow::Error::new(ChangedMeanwhile))
+            }
+        })?;
+    }
+    Ok(parse(&after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_retries_only_a_refused_replace_and_keeps_the_staged_file() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        for (kind, failures, retries) in [
+            (ErrorKind::PermissionDenied, 20, 20),
+            (ErrorKind::PermissionDenied, 21, 20),
+            (ErrorKind::InvalidInput, 1, 0),
+        ] {
+            let (mut checks, mut attempts, mut waits) = (0, 0, 0);
+            let result = retry_persist(
+                stage_write(&path, b"saved").unwrap(),
+                &path,
+                || {
+                    checks += 1;
+                    Ok(())
+                },
+                |file| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(tempfile::PersistError { file, error: kind.into() })
+                    } else {
+                        file.persist(&path)
+                    }
+                },
+                |delay| {
+                    assert_eq!(delay, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert_eq!((checks, attempts, waits), (retries + 1, retries + 1, retries));
+            if failures == retries {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"saved");
+            } else {
+                assert_eq!(result.unwrap_err().downcast::<std::io::Error>().unwrap().kind(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_from_elsewhere_stops_a_pending_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, b"original").unwrap();
+        let result = retry_persist(
+            stage_write(&path, b"staged").unwrap(),
+            &path,
+            || {
+                ensure!(fs::read(&path)? == b"original", "bindings-changed");
+                Ok(())
+            },
+            |file| Err(tempfile::PersistError { file, error: std::io::ErrorKind::PermissionDenied.into() }),
+            |_| fs::write(&path, b"edited").unwrap(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "bindings-changed");
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn neural_rendering_scale_offers_the_upscaler_modes_and_round_trips() {
+        let scale = "neural_rendering_scale";
+        assert_eq!(parse("neural_rendering_scale = 0.5")[scale], "performance");
+        let changes = Values::from([(scale.into(), "ultra performance".into())]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.starts_with("[picture]"));
+        assert_eq!(parse(&text), changes);
+        assert!(rewrite("", &Values::from([(scale.into(), "20%".into())])).is_err());
+    }
+
+    #[test]
+    fn a_missing_file_starts_from_the_measured_setup_and_keeps_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(load(temp.path()).unwrap()["upscaler"], "dlss");
+        let saved = save(temp.path(), &Values::from([("draw_scale".into(), "100%".into())])).unwrap();
+        assert_eq!(saved["draw_scale"], "100%");
+        assert_eq!(saved["frame_generation"], "2x");
+        assert_eq!(saved["upscaler_mode"], "quality");
+        assert_eq!(load(temp.path()).unwrap()["reflex"], "on");
+    }
+
+    #[test]
+    fn the_frame_rate_caps_auto_says_sixty() {
+        let def = definitions().into_iter().find(|d| d.key == "frame_rate").unwrap();
+        assert_eq!(def.default_detail, Some("60"));
+        assert!(def.choices.contains(&"60"));
+    }
+
+    #[test]
+    fn frame_warp_and_its_reach_round_trip_in_picture_settings() {
+        let (warp, reach) = ("frame_warp", "frame_warp_reach");
+        let def = definitions().into_iter().find(|d| d.key == warp).unwrap();
+        assert_eq!(def.default_detail, Some("off"));
+        assert_eq!(def.choices, ["off", "on"]);
+        let def = definitions().into_iter().find(|d| d.key == reach).unwrap();
+        assert_eq!(def.default_detail, Some("1.9"));
+        assert_eq!(def.choices, ["1.0", "1.5", "1.9", "2.5", "3.0", "4.0"]);
+        assert_eq!(parse("[picture]\nframe_warp_reach = 2.50\n")[reach], "2.5");
+        let changes = Values::from([(warp.into(), "on".into()), (reach.into(), "3.0".into())]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.starts_with("[picture]"));
+        assert_eq!(parse(&text), changes);
+        let text = text.replace("frame_warp = on", "frame_warp = on ; local experiment");
+        let reset = Values::from([(warp.into(), "off".into()), (reach.into(), DEFAULT.into())]);
+        let saved = rewrite(&text, &reset).unwrap();
+        assert!(saved.contains("frame_warp = off ; local experiment"));
+        assert_eq!(parse(&saved), Values::from([(warp.into(), "off".into())]));
+        for (key, invalid) in [(warp, "boost"), (reach, "2.2")] {
+            assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
+        }
+    }
+
+    #[test]
+    fn upscaler_mode_native_loads_by_text_and_number() {
+        for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
+            let temp = tempfile::tempdir().unwrap();
+            let text = format!("[picture]\r\n{line}");
+            atomic_write(&path(temp.path()), text.as_bytes()).unwrap();
+            assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "native", "{line}");
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_comments_sections_and_f10_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = concat!(
+            "\u{feff}; header\r\n[picture]\r\n",
+            "frame_rate = 40 ; cap\r\n",
+            "frame_rate = 60 # active\r\n",
+            "resolution = 1280x720 ; launch only\r\n",
+            "taa = default ; existing note\r\n",
+            "upscaler_mode = 0.5\r\n",
+            "newer_key = setting\r\n",
+            "[untested]\r\n",
+            "water_quality = high\r\n",
+        );
+        atomic_write(&path(temp.path()), original.as_bytes()).unwrap();
+        assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "performance");
+        let edits = Values::from([
+            ("frame_rate".into(), "30".into()),
+            ("motion_blur".into(), "off".into()),
+            ("vehicle_hd_count".into(), "4".into()),
+        ]);
+        let loaded = save(temp.path(), &edits).unwrap();
+        let updated = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(updated.starts_with("\u{feff}; header\r\n[picture]"));
+        for comment in ["; cap", "# active", "; launch only", "; existing note"] {
+            assert!(updated.contains(comment));
+        }
+        assert!(updated.contains("newer_key = setting"));
+        assert_eq!(loaded["water_quality"], "high");
+        assert_eq!(loaded["frame_rate"], "30");
+        assert_eq!(loaded, load(temp.path()).unwrap());
+        assert!(!updated.contains("resolution ="));
+        assert!(!updated.contains(" = default"));
+        assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
+    }
+
+    #[test]
+    fn removing_a_default_override_does_not_reactivate_a_duplicate() {
+        let text = "taa = 1\ntaa = default\n";
+        let cleaned = rewrite(text, &Values::new()).unwrap();
+        assert!(parse(&cleaned).is_empty());
+    }
+
+    #[test]
+    fn screen_effect_toggles_round_trip_through_settings_ini() {
+        let temp = tempfile::tempdir().unwrap();
+        let edits = Values::from([
+            ("depth_of_field".into(), "off".into()),
+            ("vignette".into(), "off".into()),
+            ("aim_vignette".into(), "off".into()),
+            ("dark_edges".into(), "off".into()),
+            ("heat_haze".into(), "off".into()),
+            ("color_filter".into(), "off".into()),
+        ]);
+        let loaded = save(temp.path(), &edits).unwrap();
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze", "color_filter"] {
+            assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
+        }
+        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+}

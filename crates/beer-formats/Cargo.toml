@@ -1,0 +1,17 @@
+[package]
+name = "beer-formats"
+description = "Platform-level data formats: texture layouts, compressed textures, audio codecs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The table file's check (`texpack::verify`).
+blake3.workspace = true
+# The second texpack decoder (`texpack_fast`, `BEER_TEXPACK_FAST`).
+beer-texfast = { path = "../beer-texfast" }
+
+[lints]
+workspace = true

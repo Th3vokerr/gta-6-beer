@@ -1,0 +1,10 @@
+[package]
+name = "beer-texfast"
+description = "The second texpack decoder (BEER_TEXPACK_FAST), built in from vendored MIT OR Apache-2.0 source"
+version = "0.2.0"
+edition = "2021"
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+[dependencies]

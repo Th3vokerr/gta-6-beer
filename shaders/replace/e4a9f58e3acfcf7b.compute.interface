@@ -1,0 +1,6 @@
+# e4a9f58e3acfcf7b.compute.hlsl: on a host of 32-lane waves the program is refused when its lane
+# pairs are (a group barrier in a loop each lane leaves on its own); the interface is then the
+# console layout's and these lines, as the replacement's header gives them.
+user 8 group-base                              # Other(260) at user-data dword 8: the first group
+strides                                        # t255, in the interface and not read
+sampler 0 00000092 00c00000 14500000 00000000  # s0: the console's words at every sample

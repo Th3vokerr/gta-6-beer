@@ -1,0 +1,3 @@
+RenoDX shader library (MIT; LICENSE beside this file): its src/shaders folder at commit bfdb52d, unchanged.
+Used by the HDR tone mapper's composite replacement, shaders/replace/7c649c422f6208e4.pixel.hdr.hlsl
+(tone mappers 5 and 6), which apps/beer/build.rs compiles with this folder's parent to include from.

@@ -1,0 +1,59 @@
+[package]
+name = "beer"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "beer"
+path = "src/main.rs"
+
+[dependencies]
+beer-core.workspace = true
+beer-pe.workspace = true
+# Decoding the title's code for the patches of `game_opt`.
+iced-x86.workspace = true
+beer-loader.workspace = true
+beer-hle.workspace = true
+beer-shader = { workspace = true, features = ["host"] }
+beer-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+beer-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+beer-tracy.workspace = true
+beer-ultrawide.workspace = true
+beer-weather.workspace = true
+beer-formats.workspace = true
+tracing.workspace = true
+# The texture table file's message and Open File window (`texpack.rs`).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "beer-core/diagnostics",
+    "beer-gpu/diagnostics",
+    "beer-hle/diagnostics",
+    "beer-loader/diagnostics",
+    "beer-shader/diagnostics",
+    "beer-weather/diagnostics",
+]
+# A Tracy profiler client (`beer-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["beer-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`beer-gpu` `aftermath.rs`, `BEER_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["beer-hle/aftermath"]
+
+[lints]
+workspace = true

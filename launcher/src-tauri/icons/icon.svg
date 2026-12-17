@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Beer: a pastel red mug with foam on near-black. -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#0d0b0c"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="55.5" fill="none" stroke="#2f282b" stroke-width="3"/>
+  <!-- handle -->
+  <path d="M168 112h14a26 26 0 0 1 0 52h-14" fill="none" stroke="#f28c8c" stroke-width="18" stroke-linecap="round"/>
+  <!-- glass -->
+  <rect x="66" y="92" width="110" height="124" rx="20" fill="#f28c8c"/>
+  <!-- bubbles / glass ridges -->
+  <path d="M98 122v66M121 122v66M144 122v66" stroke="#c75f63" stroke-width="10" stroke-linecap="round"/>
+  <!-- foam -->
+  <g fill="#f8eef0">
+    <circle cx="82" cy="92" r="22"/>
+    <circle cx="112" cy="80" r="27"/>
+    <circle cx="146" cy="84" r="24"/>
+    <circle cx="166" cy="98" r="15"/>
+    <rect x="66" y="88" width="110" height="22" rx="8"/>
+  </g>
+</svg>
