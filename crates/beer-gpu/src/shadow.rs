@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -2045,12 +2045,30 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it for the idle timeout and `IDLE_FRAMES` frames.
+///   Above the local memory budget, mapped windows can use the shorter
+///   timeout until enough bytes have been selected to cover the excess.
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // Limit work per sweep on the submission thread.
+    const PRESSURE_TRIM_BYTES: u64 = 32 << 20;
+    static TRIM_CARD: OnceLock<bool> = OnceLock::new();
+    let mut excess = if crate::perf_flags::env_bool(
+        &TRIM_CARD,
+        "BEER_SHADOW_VRAM_TRIM",
+        "trim idle mapped copies above the local video memory budget",
+    ) {
+        crate::cardmem::figures()
+            .filter(|f| f.budget != 0)
+            .map_or(0, |f| f.used.saturating_sub(f.budget))
+            .min(PRESSURE_TRIM_BYTES)
+    } else {
+        0
+    };
+    let mut pressure_bytes = 0;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2062,17 +2080,33 @@ pub(crate) fn let_go_idle() {
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                // A window of memory the GPU owns holds its bytes alone.
+                if s.owned || Arc::strong_count(s) != 1 {
+                    return false;
+                }
+                let used = s.used.load(Ordering::Relaxed);
+                let idle = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+                let reclaim = !idle
+                    && s.len <= excess
+                    && s.window
+                    && s.mapped
+                    && crate::host::long_ago(used, 2_000, IDLE_FRAMES);
+                if !(idle || reclaim) || crate::host::references(&s.buffer) != 1 {
+                    return false;
+                }
+                if reclaim {
+                    excess = excess.saturating_sub(s.len);
+                    pressure_bytes += s.len;
+                }
+                true
             })
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
+    if pressure_bytes != 0 {
+        tracing::debug!(reclaimed_kib = pressure_bytes >> 10, "idle mapped copies retired under VRAM pressure");
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {

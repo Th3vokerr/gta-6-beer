@@ -2596,6 +2596,21 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
+    // Skip cooled source heaps before gathering and sorting their live handles.
+    // Kept textures can still be released from those heaps above.
+    static COOLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let mut cooled = COOLED.lock().unwrap_or_else(|e| e.into_inner());
+    cooled.retain(|&(_, until)| until > frame);
+    let ranks: HashMap<u64, usize> = sparse
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, heap)| !cooled.iter().any(|&(h, _)| h == heap))
+        .map(|(rank, heap)| (heap, rank))
+        .collect();
+    if ranks.is_empty() {
+        return;
+    }
     // The shown textures there, by texture: the handles showing each.
     struct Group {
         rank: usize,
@@ -2608,7 +2623,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(at) = rank(hosted.heap()) else { continue };
+        let Some(&at) = ranks.get(&hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
         let movable = r.changes.is_empty()
             && hosted.settled()
@@ -2644,11 +2659,6 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    // Heaps a move out of was refused (no room elsewhere), and the frame
-    // until which they are passed over: the next looks try other heaps.
-    static COOLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-    let mut cooled = COOLED.lock().unwrap_or_else(|e| e.into_inner());
-    cooled.retain(|&(_, until)| until > frame);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
